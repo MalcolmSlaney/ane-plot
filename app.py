@@ -36,6 +36,12 @@ if "ssl" not in FLAGS:
     flags.DEFINE_boolean("ssl", True, "Enable HTTPS/SSL. Set to False to run in plain HTTP mode (useful behind Nginx reverse proxy).")
 if "query_log_file" not in FLAGS:
     flags.DEFINE_string("query_log_file", "acn_queries.log", "Path to the query log file (empty or 'none' to disable).")
+if "cors_origins" not in FLAGS:
+    flags.DEFINE_string(
+        "cors_origins",
+        "*",
+        "Allowed CORS origins for /api/* endpoints ('*' for all, comma-separated list of origins, or empty/'none' to disable).",
+    )
 
 def _prune_by_lm_score(strings, lmscores, embeddings, lm_score_thres):
     use_idx = np.nonzero(lmscores > lm_score_thres)[0]
@@ -199,7 +205,14 @@ class NNSearchBackend:
             
         print(f"Backend ready with pre-cached dimensions: {list(self.models.keys())}.")
         
-    def search_and_graph(self, query_word: str, num_requested: int, embed_type: str = None, dim: str = None):
+    def _find_neighbors(
+        self,
+        query_word: str,
+        num_requested: int,
+        embed_type: str = None,
+        dim: str = None,
+        include_embeddings: bool = False,
+    ):
         if embed_type is None:
             embed_type = FLAGS.default_embed_type
             
@@ -222,6 +235,7 @@ class NNSearchBackend:
         query_word = query_word.upper()
         
         if embed_type == "phone":
+            resolved_embed_type = "phone"
             query_pron = self.cmudict.get(query_word)
             if not query_pron:
                 query_pron = [c for c in query_word]
@@ -233,29 +247,52 @@ class NNSearchBackend:
             query_emb_tensor = phone_embedder.get_embedding(text=[query_pron]).detach().to(device=self.device)
             embeddings_db = phone_embeddings
         else:
+            resolved_embed_type = "grapheme"
             query_emb_tensor = grapheme_embedder.get_embedding(text=[query_word]).detach().to(device=self.device)
             embeddings_db = grapheme_embeddings
             
-        # Calculate distances to all wakewords
-        l2_dist = torch.sqrt(torch.sum(torch.pow(embeddings_db - query_emb_tensor, 2.0), dim=1))
-        
-        # Retrieve top k (ask for more to filter out exact query matches)
-        values, indices = torch.topk(l2_dist, dim=0, k=num_requested * 2, largest=False, sorted=True)
-        
         neighbors = []
-        shown = 0
-        rank = 0
-        while shown < num_requested and rank < len(values):
-            dist = values[rank].item()
-            result_string = self.strings[indices[rank]]
-            if result_string != query_word:
-                neighbors.append({
-                    "word": result_string,
-                    "distance": dist,
-                    "embedding": embeddings_db[indices[rank]].cpu().numpy()
-                })
-                shown += 1
-            rank += 1
+        if num_requested > 0 and len(self.strings) > 0:
+            # Calculate distances to all wakewords
+            l2_dist = torch.sqrt(torch.sum(torch.pow(embeddings_db - query_emb_tensor, 2.0), dim=1))
+            
+            # Retrieve top k (ask for more to filter out exact query matches)
+            k = min(max(num_requested * 2, num_requested + 1), len(self.strings))
+            values, indices = torch.topk(l2_dist, dim=0, k=k, largest=False, sorted=True)
+            
+            shown = 0
+            rank = 0
+            while shown < num_requested and rank < len(values):
+                dist = values[rank].item()
+                result_string = self.strings[indices[rank]]
+                if result_string != query_word:
+                    entry = {
+                        "word": result_string,
+                        "distance": dist,
+                    }
+                    if include_embeddings:
+                        entry["embedding"] = embeddings_db[indices[rank]].cpu().numpy()
+                    neighbors.append(entry)
+                    shown += 1
+                rank += 1
+                
+        return query_word, resolved_embed_type, dim_str, query_emb_tensor, neighbors
+        
+    def search_neighbors(self, query_word: str, num_requested: int, embed_type: str = None, dim: str = None):
+        query_word, resolved_embed_type, dim_str, _, neighbors = self._find_neighbors(
+            query_word, num_requested, embed_type=embed_type, dim=dim, include_embeddings=False
+        )
+        return {
+            "query": query_word,
+            "embed_type": resolved_embed_type,
+            "dim": int(dim_str) if dim_str.isdigit() else dim_str,
+            "neighbors": neighbors,
+        }
+        
+    def search_and_graph(self, query_word: str, num_requested: int, embed_type: str = None, dim: str = None):
+        query_word, _, _, query_emb_tensor, neighbors = self._find_neighbors(
+            query_word, num_requested, embed_type=embed_type, dim=dim, include_embeddings=True
+        )
             
         # Prepare graph nodes: Query + Neighbors
         nodes = [{"id": query_word, "is_query": True}]
@@ -317,32 +354,86 @@ def index():
         cached_embeddings=cached_dims
     )
 
-@app.route("/api/search")
-def api_search():
+@app.after_request
+def add_cors_headers(response):
+    if not request.path.startswith("/api/"):
+        return response
+
+    cors_config = (FLAGS.cors_origins if FLAGS.is_parsed() else "*").strip()
+    if not cors_config or cors_config.lower() == "none":
+        return response
+
+    if cors_config == "*":
+        response.headers["Access-Control-Allow-Origin"] = "*"
+    else:
+        allowed_origins = [o.strip() for o in cors_config.split(",") if o.strip()]
+        request_origin = request.headers.get("Origin")
+        if request_origin in allowed_origins:
+            response.headers["Access-Control-Allow-Origin"] = request_origin
+            response.vary.add("Origin")
+        else:
+            return response
+
+    response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+    req_headers = request.headers.get("Access-Control-Request-Headers")
+    response.headers["Access-Control-Allow-Headers"] = req_headers if req_headers else "Content-Type"
+    response.headers["Access-Control-Max-Age"] = "86400"
+    return response
+
+def _parse_search_params():
     word = request.args.get("word", "").strip()
     n = request.args.get("n", FLAGS.default_neighbors, type=int)
     embed_type = request.args.get("embed_type", FLAGS.default_embed_type).strip()
     dim = request.args.get("dim", request.args.get("embedding_dim", str(FLAGS.embedding_dim))).strip()
-    
-    if not word:
-        return jsonify({"error": "word parameter is required"}), 400
-        
-    # Append-only query logging
+    return word, n, embed_type, dim
+
+def _log_query(word, n, embed_type, dim):
     if FLAGS.query_log_file and FLAGS.query_log_file.lower() != "none":
         try:
             import datetime
             timestamp = datetime.datetime.now().isoformat()
-            client_ip = request.headers.get('X-Forwarded-For', request.remote_addr).split(',')[0].strip()
+            client_ip = request.headers.get('X-Forwarded-For', request.remote_addr or "").split(',')[0].strip()
             log_entry = f"{timestamp}\t{client_ip}\t{word}\t{n}\t{embed_type}\t{dim}\n"
             with open(FLAGS.query_log_file, "a", encoding="utf-8") as f:
                 f.write(log_entry)
         except Exception as e:
             print(f"Warning: Failed to write to query log: {e}")
+
+@app.route("/api/search")
+def api_search():
+    word, n, embed_type, dim = _parse_search_params()
+    
+    if not word:
+        return jsonify({"error": "word parameter is required"}), 400
+    if n < 0:
+        return jsonify({"error": "n must be a non-negative integer"}), 400
+        
+    _log_query(word, n, embed_type, dim)
         
     try:
         b = get_backend()
         graph_data = b.search_and_graph(word, n, embed_type=embed_type, dim=dim)
         return jsonify(graph_data)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/api/neighbors")
+def api_neighbors():
+    word, n, embed_type, dim = _parse_search_params()
+    
+    if not word:
+        return jsonify({"error": "word parameter is required"}), 400
+    if n < 0:
+        return jsonify({"error": "n must be a non-negative integer"}), 400
+        
+    _log_query(word, n, embed_type, dim)
+        
+    try:
+        b = get_backend()
+        result = b.search_neighbors(word, n, embed_type=embed_type, dim=dim)
+        return jsonify(result)
     except Exception as e:
         import traceback
         traceback.print_exc()

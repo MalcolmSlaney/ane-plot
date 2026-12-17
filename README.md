@@ -51,3 +51,23 @@ python app.py
 ```
 
 Open your browser and navigate to [http://127.0.0.1:5001](http://127.0.0.1:5001) to interact with the graph!
+
+## Web API
+
+The server exposes JSON `GET` endpoints with CORS enabled by default (configured via `--cors_origins`, defaulting to `*`; pass a comma-separated list of origins to restrict access, or `none` to disable):
+
+- **`GET /api/neighbors`** — Lightweight nearest-neighbor lookup returning ranked words and L2 distances (skips t-SNE and pairwise graph edges):
+  ```bash
+  curl "http://127.0.0.1:5001/api/neighbors?word=hello&n=5&embed_type=grapheme&dim=64"
+  ```
+  ```json
+  {
+    "query": "HELLO",
+    "embed_type": "grapheme",
+    "dim": 64,
+    "neighbors": [
+      { "word": "HALO", "distance": 0.42 }
+    ]
+  }
+  ```
+- **`GET /api/search`** — Full graph response (`nodes` with 2D t-SNE coordinates and `edges` with pairwise distances/weights), accepting the same query parameters (`word`, `n`, `embed_type`, `dim`).
