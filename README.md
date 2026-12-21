@@ -61,6 +61,35 @@ python app.py --nossl --host=127.0.0.1
 
 Open your browser and navigate to [http://127.0.0.1:5001](http://127.0.0.1:5001) to interact with the graph!
 
+### 5. Run as a service
+To run this as a service (so it starts automatically on reboot) put this into /etc/systemd/system/acn-plot.service
+```
+[Unit]
+Description=Acoustic Neighbor Graph Flask Server
+After=network.target nginx.service
+
+[Service]
+Type=simple
+User=mslaney
+WorkingDirectory=/home/mslaney/Projects/acn-plot
+# Runs under Conda environment virtualenv python with SIGHUP ignored, reverse proxied plain HTTP on port 5001
+# ExecStart=/home/mslaney/miniconda3/envs/ane/bin/python app.py --nossl --host=127.0.0.1 --port=5001 --query_log_
+ExecStart=/home/mslaney/miniconda3/envs/ane/bin/gunicorn --workers 1 --bind 0.0.0.0:5001 --timeout 120 wsgi:app
+file=/home/mslaney/Projects/acn-plot/acn_queries.log
+Restart=always
+RestartSec=5
+StandardOutput=syslog
+StandardError=syslog
+SyslogIdentifier=acn-plot
+
+[Install]
+WantedBy=multi-user.target
+```
+To restart the server run
+```bash
+sudo systemctl restart acn-plot.service
+```
+
 ## Web API
 
 The server exposes JSON `GET` endpoints with CORS enabled by default (configured via `--cors_origins`, defaulting to `*`; pass a comma-separated list of origins to restrict access, or `none` to disable):
