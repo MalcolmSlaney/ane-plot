@@ -76,6 +76,11 @@ def load_cmudict(path):
     print(f"Loaded {len(cmudict)} words from CMUdict.")
     return cmudict
 
+
+class EmbeddingInputError(ValueError):
+    pass
+
+
 class NNSearchBackend:
     def __init__(self, device: torch.device):
         self.device = device
@@ -205,7 +210,48 @@ class NNSearchBackend:
             }
             
         print(f"Backend ready with pre-cached dimensions: {list(self.models.keys())}.")
-        
+
+    def get_embedding(self, word, phonemes, embed_type, dim):
+        if dim not in self.models:
+            available = ", ".join(sorted(self.models, key=int)) or "none"
+            raise EmbeddingInputError(f"Dimension {dim!r} is not loaded; available dimensions: {available}.")
+
+        model_entry = self.models[dim]
+        if phonemes:
+            query = " ".join(phonemes.upper().split())
+            phones = query.split()
+        else:
+            query = word.upper()
+            phones = None
+
+        if embed_type == "phone":
+            embedder = model_entry["phone_embedder"]
+            if phones is None:
+                phones = self.cmudict.get(query)
+                if not phones:
+                    raise EmbeddingInputError(f"No CMUdict pronunciation found for {query!r}.")
+            invalid = sorted({phone for phone in phones if phone not in embedder.model.subword_to_idx})
+            if invalid:
+                raise EmbeddingInputError(f"Unsupported phonemes: {', '.join(invalid)}.")
+            model_input = phones
+        else:
+            embedder = model_entry["grapheme_embedder"]
+            invalid = sorted({char for char in query if char not in embedder.model.subword_to_idx})
+            if invalid:
+                raise EmbeddingInputError(f"Unsupported graphemes: {', '.join(repr(char) for char in invalid)}.")
+            model_input = query
+
+        embedding = embedder.get_embedding(text=[model_input]).detach().cpu()[0].tolist()
+        result = {
+            "query": query,
+            "embed_type": embed_type,
+            "dim": int(dim),
+            "embedding": embedding,
+        }
+        if phones is not None:
+            result["phonemes"] = phones
+        return result
+
     def _find_neighbors(
         self,
         query_word: str,
@@ -419,6 +465,31 @@ def _log_query(word, n, embed_type, dim):
                 f.write(log_entry)
         except Exception as e:
             print(f"Warning: Failed to write to query log: {e}")
+
+@app.route("/api/embedding")
+def api_embedding():
+    word = request.args.get("word", "").strip()
+    phonemes = request.args.get("phonemes", "").strip()
+    if bool(word) == bool(phonemes):
+        return jsonify({"error": "Provide exactly one of word or phonemes."}), 400
+
+    embed_type = request.args.get(
+        "embed_type", "phone" if phonemes else FLAGS.default_embed_type
+    ).strip().lower()
+    if embed_type not in ("grapheme", "phone"):
+        return jsonify({"error": "embed_type must be grapheme or phone."}), 400
+    if phonemes and embed_type != "phone":
+        return jsonify({"error": "Phonemes require embed_type=phone."}), 400
+
+    dim = request.args.get("dim", request.args.get("embedding_dim", str(FLAGS.embedding_dim))).strip()
+    try:
+        result = get_backend().get_embedding(word, phonemes, embed_type, dim)
+    except EmbeddingInputError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception:
+        app.logger.exception("Failed to compute embedding")
+        return jsonify({"error": "Failed to compute embedding."}), 500
+    return jsonify(result)
 
 @app.route("/api/search")
 def api_search():

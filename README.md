@@ -94,6 +94,17 @@ sudo systemctl restart acn-plot.service
 
 The server exposes JSON `GET` endpoints with CORS enabled by default (configured via `--cors_origins`, defaulting to `*`; pass a comma-separated list of origins to restrict access, or `none` to disable):
 
+- **`GET /api/embedding`** — Return the embedding for either a word or a sequence of CMUdict/ARPAbet phonemes:
+  ```bash
+  curl -G "http://127.0.0.1:5001/api/embedding" --data-urlencode "word=hello" --data-urlencode "dim=64"
+  curl -G "http://127.0.0.1:5001/api/embedding" --data-urlencode "phonemes=HH AH0 L OW1" --data-urlencode "dim=64"
+  ```
+  The response contains `query`, `embed_type`, `dim`, and an `embedding` array of that length. Phone responses also include the normalized `phonemes` array. Provide exactly one of `word` or `phonemes`; phonemes are space-separated and vowels include stress digits.
+
+  Word queries use the configured default embedding type (`grapheme` by default); use `embed_type=phone` to look up a word's pronunciation in CMUdict. Phoneme queries use the phone model. Unknown pronunciations and unsupported characters or phonemes return HTTP 400 rather than substituting a different input.
+
+  `dim` (also accepted as `embedding_dim`) defaults to `--embedding_dim` and must name a dimension already loaded by the server; unavailable sizes return HTTP 400 listing the loaded dimensions. The models have fixed dimensions, not arbitrary output sizes. Configure loaded sizes with `--cached_embeddings` and ensure their model directories exist.
+
 - **`GET /api/neighbors`** — Lightweight nearest-neighbor lookup returning ranked words and L2 distances (skips t-SNE and pairwise graph edges):
   ```bash
   curl "http://127.0.0.1:5001/api/neighbors?word=hello&n=5&embed_type=grapheme&dim=64"
