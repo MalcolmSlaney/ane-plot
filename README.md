@@ -53,6 +53,12 @@ Start the Flask application (it runs on port 5001 to avoid conflicts with macOS 
 python app.py
 ```
 
+By default, neighbors are selected from the specialized wakeword vocabulary. To return only neighbors whose words appear in CMUdict, start the server with:
+
+```bash
+python app.py --cmudict_only_neighbors
+```
+
 The server uses HTTPS by default, which needs the `cryptography` package. For local use, run it over plain HTTP instead:
 
 ```bash

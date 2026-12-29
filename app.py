@@ -17,6 +17,12 @@ app = Flask(__name__)
 FLAGS = flags.FLAGS
 if "cmudict_path" not in FLAGS:
     flags.DEFINE_string("cmudict_path", "cmudict-0.7b", "Path to the CMUdict file.")
+if "cmudict_only_neighbors" not in FLAGS:
+    flags.DEFINE_boolean(
+        "cmudict_only_neighbors",
+        False,
+        "Restrict returned neighbors to words listed in CMUdict.",
+    )
 if "host" not in FLAGS:
     flags.DEFINE_string("host", "0.0.0.0", "Host interface to bind the Flask server to.")
 if "port" not in FLAGS:
@@ -109,6 +115,9 @@ class NNSearchBackend:
         self.strings, self.lmscores, base_grapheme_embeddings = _prune_by_lm_score(
             self.strings, self.lmscores, base_grapheme_embeddings, lm_score_thres=-14.0
         )
+        self.cmudict_indices = [
+            index for index, word in enumerate(self.strings) if word in self.cmudict
+        ]
         
         # Determine list of embedding dimensions to pre-cache
         cached_dims = [str(d).strip() for d in FLAGS.cached_embeddings if str(d).strip()]
@@ -297,28 +306,36 @@ class NNSearchBackend:
             resolved_embed_type = "grapheme"
             query_emb_tensor = grapheme_embedder.get_embedding(text=[query_word]).detach().to(device=self.device)
             embeddings_db = grapheme_embeddings
+
+        candidate_indices = self.cmudict_indices if FLAGS.cmudict_only_neighbors else None
+        candidate_embeddings = (
+            embeddings_db[candidate_indices] if candidate_indices is not None else embeddings_db
+        )
             
         neighbors = []
-        if num_requested > 0 and len(self.strings) > 0:
-            # Calculate distances to all wakewords
-            l2_dist = torch.sqrt(torch.sum(torch.pow(embeddings_db - query_emb_tensor, 2.0), dim=1))
+        if num_requested > 0 and len(candidate_embeddings) > 0:
+            # Calculate distances to the eligible vocabulary.
+            l2_dist = torch.sqrt(torch.sum(torch.pow(candidate_embeddings - query_emb_tensor, 2.0), dim=1))
             
             # Retrieve top k (ask for more to filter out exact query matches)
-            k = min(max(num_requested * 2, num_requested + 1), len(self.strings))
+            k = min(max(num_requested * 2, num_requested + 1), len(candidate_embeddings))
             values, indices = torch.topk(l2_dist, dim=0, k=k, largest=False, sorted=True)
             
             shown = 0
             rank = 0
             while shown < num_requested and rank < len(values):
                 dist = values[rank].item()
-                result_string = self.strings[indices[rank]]
+                candidate_index = int(indices[rank])
+                if candidate_indices is not None:
+                    candidate_index = candidate_indices[candidate_index]
+                result_string = self.strings[candidate_index]
                 if result_string != query_word:
                     entry = {
                         "word": result_string,
                         "distance": dist,
                     }
                     if include_embeddings:
-                        entry["embedding"] = embeddings_db[indices[rank]].cpu().numpy()
+                        entry["embedding"] = embeddings_db[candidate_index].cpu().numpy()
                     neighbors.append(entry)
                     shown += 1
                 rank += 1

@@ -28,10 +28,38 @@ class EmbeddingApiTest(unittest.TestCase):
         self.grapheme = FakeEmbedder(string.ascii_uppercase + " ", [1.0, 2.0])
         self.phone = FakeEmbedder(["HH", "AH0", "L", "OW1"], [3.0, 4.0])
         self.backend = app_module.NNSearchBackend.__new__(app_module.NNSearchBackend)
+        self.backend.device = app_module.device
         self.backend.models = {
-            "2": {"grapheme_embedder": self.grapheme, "phone_embedder": self.phone}
+            "2": {
+                "grapheme_embedder": self.grapheme,
+                "phone_embedder": self.phone,
+                "grapheme_embeddings": torch.tensor(
+                    [
+                        [1.0, 2.0],
+                        [1.01, 2.0],
+                        [1.1, 2.0],
+                        [1.02, 2.0],
+                        [1.2, 2.0],
+                    ]
+                ),
+                "phone_embeddings": torch.tensor(
+                    [
+                        [1.0, 2.0],
+                        [1.01, 2.0],
+                        [1.1, 2.0],
+                        [1.02, 2.0],
+                        [1.2, 2.0],
+                    ]
+                ),
+            }
         }
-        self.backend.cmudict = {"HELLO": ["HH", "AH0", "L", "OW1"]}
+        self.backend.cmudict = {
+            "HELLO": ["HH", "AH0", "L", "OW1"],
+            "WORLD": ["W", "ER1", "L", "D"],
+            "WORDS": ["W", "ER1", "D", "Z"],
+        }
+        self.backend.strings = ["HELLO", "NONDICT1", "WORLD", "NONDICT2", "WORDS"]
+        self.backend.cmudict_indices = [0, 2, 4]
         self.client = app_module.app.test_client()
         self.backend_patch = patch.object(app_module, "get_backend", return_value=self.backend)
         self.backend_patch.start()
@@ -105,6 +133,35 @@ class EmbeddingApiTest(unittest.TestCase):
                 response = self.client.get("/api/embedding?word=hello&dim=2")
         self.assertEqual(response.status_code, 500)
         self.assertEqual(response.json, {"error": "Failed to compute embedding."})
+
+    def test_neighbors_can_be_restricted_to_cmudict(self):
+        original_flag = app_module.FLAGS.cmudict_only_neighbors
+        app_module.FLAGS.cmudict_only_neighbors = True
+        try:
+            response = self.client.get(
+                "/api/neighbors", query_string={"word": "hello", "n": "2", "dim": "2"}
+            )
+        finally:
+            app_module.FLAGS.cmudict_only_neighbors = original_flag
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [neighbor["word"] for neighbor in response.json["neighbors"]], ["WORLD", "WORDS"]
+        )
+
+    def test_neighbors_are_unrestricted_by_default(self):
+        original_flag = app_module.FLAGS.cmudict_only_neighbors
+        app_module.FLAGS.cmudict_only_neighbors = False
+        try:
+            response = self.client.get(
+                "/api/neighbors", query_string={"word": "hello", "n": "2", "dim": "2"}
+            )
+        finally:
+            app_module.FLAGS.cmudict_only_neighbors = original_flag
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [neighbor["word"] for neighbor in response.json["neighbors"]],
+            ["NONDICT1", "NONDICT2"],
+        )
 
 
 if __name__ == "__main__":
